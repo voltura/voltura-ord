@@ -6,7 +6,7 @@ function client(){
  let cookie='';return {async call(path,data,status=200,headers={}){
   const r=await fetch(base+path,{method:data?'POST':'GET',headers:{Cookie:cookie,'Content-Type':'application/json',...headers},body:data?JSON.stringify(data):undefined});
   for(const item of r.headers.getSetCookie())cookie=item.split(';')[0];
-  const v=await r.json();assert.equal(r.status,status,JSON.stringify(v));return v;
+  const v=await r.json();if(Array.isArray(status))assert.ok(status.includes(r.status),JSON.stringify(v));else assert.equal(r.status,status,JSON.stringify(v));return v;
  }};
 }
 const a=client(),b=client(),anonymous=client();
@@ -24,5 +24,28 @@ await a.call('/api/push',{op:'disable'},400,{'sec-fetch-site':'cross-site'});
 assert.equal((await a.call('/api/push')).enabled,true);
 await b.call('/api/push',{op:'disable'});assert.equal((await a.call('/api/push')).enabled,true);
 await a.call('/api/push',{op:'disable'});assert.equal((await a.call('/api/push')).enabled,false);
-await a.call('/api/push',{op:'subscribe',subscription});await a.call('/api/player',{op:'logout'});await a.call('/api/push',undefined,401);
+const previous=(await a.call('/api/push')).subscriptionId;
+assert.equal(previous,null);
+await a.call('/api/push',{op:'subscribe',subscription:{...subscription,expirationTime:Date.now()-1}},400);
+await a.call('/api/push',{op:'subscribe',subscription:{...subscription,keys:{...subscription.keys,p256dh:Buffer.concat([Buffer.from([4]),Buffer.alloc(64)]).toString('base64url')}}},400);
+await a.call('/api/push',{op:'subscribe',subscription});
+const old=(await a.call('/api/push')).subscriptionId;
+const replacement={...subscription,endpoint:subscription.endpoint+'-rotated'};
+await a.call('/api/push',{op:'rotate',previousId:old,subscription:replacement});
+assert.notEqual((await a.call('/api/push')).subscriptionId,old);
+await a.call('/api/push',{op:'disable'});
+await a.call('/api/push',{op:'rotate',previousId:old,subscription},409);
+assert.equal((await a.call('/api/push')).enabled,false);
+const independent={...subscription,endpoint:subscription.endpoint+'-independent'};
+await b.call('/api/push',{op:'subscribe',subscription:independent});
+await a.call('/api/push',{op:'subscribe',subscription});
+await b.call('/api/push',{op:'subscribe',subscription},409);
+assert.equal((await b.call('/api/push')).enabled,true);
+const both={...subscription,endpoint:subscription.endpoint+'-competition'};
+const ids=await Promise.all([a,b].map(c=>c.call('/api/push').then(r=>r.subscriptionId)));
+const results=await Promise.all([a,b].map(c=>c.call('/api/push',{op:'subscribe',subscription:both},[200,409])));
+const loser=results.findIndex(r=>!!r.error);
+assert.notEqual(loser,-1);assert.equal(results.filter(r=>r.enabled===true).length,1);
+assert.equal((await [a,b][loser].call('/api/push')).subscriptionId,ids[loser]);
+await a.call('/api/player',{op:'logout'});await a.call('/api/push',undefined,401);
 console.log('Push API passed: device authorization, subscription persistence, ownership, SSRF rejection, CSRF, disable and logout. No notification was sent.');

@@ -22,6 +22,8 @@ const localBindingConfig = {
         {
           binding: d1,
           database_name: "site-creator-d1",
+          // Wrangler resolves this relative to the generated dist/server config.
+          migrations_dir: "../.openai/drizzle",
           database_id: SITE_CREATOR_PLACEHOLDER_DATABASE_ID,
         },
       ]

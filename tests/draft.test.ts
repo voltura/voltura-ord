@@ -7,6 +7,7 @@ function running() {
   const game = newGame("draft-test", "Anna", "test");
   game.status = "playing";
   game.players[1] = "Bo";
+  game.racks[0] = ["A","S","K"].map((letter,i)=>({id:`rack-${i}`,letter,points:1}));
   game.turn = 1;
   game.racks[1] = [
     { id: "opponent-b", letter: "B", points: 2 },
@@ -58,4 +59,17 @@ test("finished games clear the draft and out-of-turn submissions are still rejec
   const draft = [{ tileId: view.rack[0].id, index: 112 }];
   assert.deepEqual(reconcileDraft(draft, { ...view, status: "finished" }), []);
   assert.throws(() => applyAction(game, 0, { id: "too-early", version: game.version, kind: "play", placements: draft }, () => true));
+});
+
+test("damaged local data preserves valid placements and ignores unassigned jokers", () => {
+  const view = publicView(running(), 0);
+  view.rack.push({id:"blank", letter:"", points:0});
+  const valid = {tileId:"rack-0", index:111};
+  assert.deepEqual(reconcileDraft({placements:[valid]}, view), []);
+  assert.deepEqual(reconcileDraft([null, 3, valid, {tileId:"blank",index:112,letter:9}], view), [valid]);
+  assert.deepEqual(reconcileDraft([{tileId:"blank",index:112}, {tileId:"blank",index:113,letter:"o\u0308"}], view),
+    [{tileId:"blank",index:113,letter:"Ö"}]);
+  assert.deepEqual(reconcileDraft([{...valid, letter:"Ö"}], view), [valid]);
+  const draft = [valid];
+  assert.equal(reconcileDraft(draft, view), draft);
 });

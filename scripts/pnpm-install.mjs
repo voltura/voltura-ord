@@ -56,7 +56,8 @@ export class InstallProgress {
     if (event?.name !== "pnpm:progress" || event.requester !== this.project ||
         !["fetched", "found_in_store"].includes(event.status)) return;
     if (typeof event.packageId !== "string" || !event.packageId || event.packageId.length > 4096 ||
-        this.reused.size + this.downloaded.size >= MAX_PACKAGES) {
+        (this.reused.size + this.downloaded.size >= MAX_PACKAGES &&
+          !this.reused.has(event.packageId) && !this.downloaded.has(event.packageId))) {
       this.invalid = true;
       return;
     }
@@ -133,7 +134,7 @@ async function openLock(filename, waitSeconds) {
     });
     if (code === 0) return { status: "locked", fd };
     closeSync(fd);
-    return { status: code === undefined ? "unavailable" : "busy" };
+    return { status: code === 1 ? "busy" : "unavailable" };
   } catch {
     if (fd !== undefined) closeSync(fd);
     return { status: "unavailable" };

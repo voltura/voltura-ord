@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  access,
   mkdir,
   readFile,
   readdir,
@@ -8,6 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { watch } from "node:fs";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { JSONRPCClient } from "json-rpc-2.0";
@@ -118,31 +120,35 @@ try {
   throw error;
 }
 async function serve(name) {
+  const request = path.join(directory, name);
+  const output = request.replace(/\.request$/, ".response");
   active.add(name);
   try {
-    const body = await readFile(path.join(directory, name), "utf8");
+    const body = await readFile(request, "utf8");
     const response = await binding.fetch(
       new Request("http://preview/invoke", { method: "POST", body }),
     );
     if (!closing) {
-      const output = path.join(
-        directory,
-        name.replace(".request", ".response"),
-      );
       await writeFile(`${output}.tmp`, await response.text(), { mode: 0o600 });
       await rename(`${output}.tmp`, output);
+      // The requester may have gone away while the provider was working.
+      try {
+        await access(request);
+      } catch {
+        await rm(output, { force: true });
+      }
     }
   } catch {
     // A timed-out caller can remove its request. The native call is never retried.
   } finally {
-    await rm(path.join(directory, name), { force: true });
+    await Promise.allSettled([rm(request, { force: true }), rm(`${output}.tmp`, { force: true })]);
     active.delete(name);
   }
 }
 let scanning = false;
 // The mailbox crosses network namespaces through the shared project directory.
 // Atomic renames keep the reader from seeing partially written messages.
-const poller = setInterval(async () => {
+async function scan() {
   if (closing || scanning) return;
   scanning = true;
   try {
@@ -158,7 +164,20 @@ const poller = setInterval(async () => {
   } finally {
     scanning = false;
   }
-}, 50);
+}
+// File notifications handle local requests immediately. Shared mounts can miss
+// events, so retain a low-frequency scan as a fallback.
+let watcher;
+try {
+  watcher = watch(directory, (_event, file) => {
+    if (!file || file.endsWith(".request")) void scan();
+  });
+  watcher.on("error", () => watcher.close());
+} catch {
+  // Some managed filesystems only support polling.
+}
+const poller = setInterval(scan, 500);
+void scan();
 const expiry =
   limits.lifetimeMs === undefined
     ? undefined
@@ -183,6 +202,7 @@ async function close() {
   if (closing) return;
   closing = true;
   clearInterval(poller);
+  watcher?.close();
   clearTimeout(expiry);
   binding.close();
   rpc.rejectAllPendingRequests("The connector preview session ended.");

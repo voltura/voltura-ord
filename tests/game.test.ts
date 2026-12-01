@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { applyAction, BONUSES, DISTRIBUTION, evaluate, newGame, POINTS, publicView, type BoardTile, type Game, type Placement, type Tile } from "../lib/game.ts";
-const buckets:Record<string,string>=JSON.parse(readFileSync(new URL("../data/words.json",import.meta.url),"utf8"));
-const valid=(w:string)=>buckets[w.slice(0,2)]?.includes(`\n${w}\n`) || false;
+import { createHash } from "node:crypto";
+import { DICTIONARY, isWord as valid } from "../lib/dictionary.ts";
+import { applyAction, BONUSES, DISTRIBUTION, evaluate, GameError, newGame, POINTS, publicView, randomInt, type BoardTile, type Game, type Placement, type Tile } from "../lib/game.ts";
 const tiles=(letters:string):Tile[]=>[...letters].map((letter,i)=>({id:`t${i}`,letter:letter==="?"?"":letter,points:POINTS[letter] || 0}));
 const empty=()=>Array<BoardTile|null>(225).fill(null);
 function place(board:(BoardTile|null)[],word:string,start:number,step=1){tiles(word).forEach((t,i)=>board[start+i*step]={...t,id:`old${start+i*step}`});return board;}
@@ -99,4 +99,67 @@ test("empty bag and rack ends match, transfers opponent leftovers, partial rack 
   const g=running();g.bag=[];g.racks=[tiles("BOK"),tiles("XZ")];
   const next=applyAction(g,0,{id:"finish",version:0,kind:"play",placements:placements(g.racks[0],111)},valid);
   assert.equal(next.status,"finished");assert.deepEqual(next.adjustments,[8,-8]);assert.deepEqual(next.scores,[18,-8]);assert.equal(next.history[0].bonus,0);
+});
+
+test("every packed word matches the released dictionary and is found by production lookup", () => {
+  const packed: Record<string,string> = JSON.parse(readFileSync(new URL("../data/words.json",import.meta.url), "utf8"));
+  const hash = createHash("sha256").update("[");
+  let count = 0;
+  for (const prefix of Object.keys(packed).sort()) {
+    const bucket = packed[prefix].slice(1,-1).split("\n").map(suffix=>prefix+suffix);
+    for (const word of bucket) assert.equal(valid(word), true, word);
+    if (count) hash.update(",");
+    hash.update(JSON.stringify(bucket).slice(1,-1));
+    count += bucket.length;
+  }
+  assert.equal(count, DICTIONARY.words);
+  assert.equal(hash.update("]").digest("hex"), DICTIONARY.sha256);
+  for (const input of ["", "B", "BO\nBOA", "bok", "Å".repeat(16)]) assert.equal(valid(input), false);
+  assert.throws(()=>valid("BOK", "unknown"), /version/);
+});
+
+test("main word and crosswords follow board order regardless of placement sequence", () => {
+  const board = empty(), rack = tiles("BOK");
+  place(board,"A",110);
+  place(board,"T",140);
+  const placementsDown = placements(rack,111,15);
+  const expected = evaluate(board,rack,placementsDown);
+  assert.deepEqual(expected.words.map(w=>w.text), ["BOK","AB","TK"]);
+  assert.deepEqual(evaluate(board,rack,[...placementsDown].reverse()), expected);
+});
+
+test("rule errors highlight missing cells and list duplicate rejected words only once", () => {
+  const rack = tiles("AT");
+  assert.throws(()=>evaluate(empty(),rack,placements(rack,20)),
+    (e: unknown)=> e instanceof GameError && e.cells.join() === "112");
+  assert.throws(()=>evaluate(empty(),rack,[{tileId:"t0",index:111},{tileId:"t1",index:113}]),
+    (e: unknown)=> e instanceof GameError && e.cells.join() === "112");
+  const board=place(empty(),"AA",111), rr=tiles("TT"), checked: string[]=[];
+  assert.throws(()=>evaluate(board,rr,placements(rr,126),w=>{checked.push(w);return w==="TT";}),
+    (e: unknown)=> e instanceof GameError && e.message.startsWith("AT finns") && e.cells.length===4);
+  assert.deepEqual(checked, ["TT","AT"]);
+});
+
+test("jokers accept decomposed Swedish letters and reject lookalikes", () => {
+  const rack = tiles("?L"), draft = placements(rack,112);
+  draft[0].letter = "o\u0308";
+  assert.equal(evaluate(empty(),rack,draft,valid).words[0].text, "ÖL");
+  for (const letter of ["ı","ſ","ß","AB"]) {
+    draft[0].letter = letter;
+    assert.throws(()=>evaluate(empty(),rack,draft), /jokern/);
+  }
+});
+
+test("action identifiers cannot collide in history or acknowledge a different operation", () => {
+  const g = running(), action = {id:"same", version:0, kind:"pass" as const};
+  const next = applyAction(g, 0, action, valid);
+  assert.throws(()=>applyAction(next,1,{...action,version:1},valid), /ID/);
+  assert.throws(()=>applyAction(next,0,{...action,kind:"exchange"},valid), /ID/);
+  assert.equal(applyAction(next,0,action,valid), next);
+});
+
+test("invalid random ranges fail immediately and the full unsigned range works", () => {
+  for (const max of [0,-1,0.5,NaN,Infinity,2**32+1]) assert.throws(()=>randomInt(max), RangeError);
+  assert.equal(randomInt(1),0);
+  assert.ok(randomInt(2**32) < 2**32);
 });

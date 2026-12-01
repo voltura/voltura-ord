@@ -139,23 +139,28 @@ export async function runNpmInstall(command, cacheSeed = "not_applicable") {
       if (configured.status === 0) registry = configured.stdout.trim();
     } catch {}
   }
-  const progress = new NpmCacheProgress(registry);
+  const progress = descriptor === undefined ? undefined : new NpmCacheProgress(registry);
   let receivedSignal;
+  let child;
   const handlers = ["SIGINT", "SIGHUP", "SIGTERM"].map((signal) => {
     const handler = () => {
       receivedSignal ??= signal;
+      // Portable callers can signal the wrapper PID directly.
+      if (process.platform === "win32" || process.env.SITES_ENV_READY !== "1") {
+        child?.kill(process.platform === "win32" ? "SIGTERM" : signal);
+      }
     };
     process.on(signal, handler);
     return [signal, handler];
   });
   let result = { code: 1, signal: null };
   try {
-    const child = spawn(executable, [...args, "--loglevel=http"], {
+    child = spawn(executable, progress ? [...args, "--loglevel=http"] : args, {
       env,
-      stdio: ["inherit", "inherit", "pipe"],
+      stdio: ["inherit", "inherit", progress ? "pipe" : "inherit"],
     });
-    const lines = createInterface({ input: child.stderr, crlfDelay: Infinity });
-    lines.on("line", (line) => {
+    const lines = progress && createInterface({ input: child.stderr, crlfDelay: Infinity });
+    lines?.on("line", (line) => {
       progress.accept(line);
       // Do not add package URLs to normal helper output just for telemetry.
       if (!line.startsWith("npm http ")) process.stderr.write(`${line}\n`);
@@ -172,7 +177,7 @@ export async function runNpmInstall(command, cacheSeed = "not_applicable") {
         });
       }),
     );
-    lines.close();
+    lines?.close();
     if (startError) process.stderr.write("Unable to start npm.\n");
   } finally {
     for (const [signal, handler] of handlers)
@@ -180,7 +185,7 @@ export async function runNpmInstall(command, cacheSeed = "not_applicable") {
     result.signal ??= receivedSignal;
     try {
       let counts = {};
-      if (result.code === 0 && !result.signal) {
+      if (progress && result.code === 0 && !result.signal) {
         try {
           counts = progress.counts(
             JSON.parse(readFileSync("node_modules/.package-lock.json", "utf8")),

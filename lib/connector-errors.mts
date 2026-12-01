@@ -1,44 +1,51 @@
 import { z } from "zod/v4";
 
+function createResponseSchemas() {
+  const requestId = z
+    .string()
+    .regex(/^[A-Za-z0-9._:-]{1,128}$/)
+    .optional()
+    .catch(undefined);
+  const envelope = {
+    error: z.never().optional(),
+    content: z.never().optional(),
+    structuredContent: z.never().optional(),
+    isError: z.never().optional(),
+    requestId,
+  };
+  const content = z.object({
+    content: z.array(z.object({ type: z.string() }).catchall(z.json())),
+    structuredContent: z.json().optional(),
+    isError: z.never().optional(),
+    error: z.never().optional(),
+  });
+  const failure = z.object({
+    ...envelope,
+    status: z
+      .string()
+      .min(1)
+      .refine((value) => value !== "success"),
+    message: z.string().min(1),
+    retryAfterMs: z.number().int().nonnegative().safe().optional(),
+    result: content.optional(),
+  });
+  const success = z.object({
+    ...envelope,
+    status: z.literal("success"),
+    result: content,
+    message: z.never().optional(),
+    retryAfterMs: z.never().optional(),
+  });
+  return { success, failure };
+}
+
+let schemas: ReturnType<typeof createResponseSchemas> | undefined;
+
 /** Validate and project runtime results onto the public connector response. */
 export function connectorResponse(result: unknown): Response {
   try {
     // Keep server-only parsing lazy so client recovery UI can tree-shake it out.
-    const requestId = z
-      .string()
-      .regex(/^[A-Za-z0-9._:-]{1,128}$/)
-      .optional()
-      .catch(undefined);
-    const envelope = {
-      error: z.never().optional(),
-      content: z.never().optional(),
-      structuredContent: z.never().optional(),
-      isError: z.never().optional(),
-      requestId,
-    };
-    const content = z.object({
-      content: z.array(z.object({ type: z.string() }).catchall(z.json())),
-      structuredContent: z.json().optional(),
-      isError: z.never().optional(),
-      error: z.never().optional(),
-    });
-    const failure = z.object({
-      ...envelope,
-      status: z
-        .string()
-        .min(1)
-        .refine((value) => value !== "success"),
-      message: z.string().min(1),
-      retryAfterMs: z.number().int().nonnegative().safe().optional(),
-      result: content.optional(),
-    });
-    const success = z.object({
-      ...envelope,
-      status: z.literal("success"),
-      result: content,
-      message: z.never().optional(),
-      retryAfterMs: z.never().optional(),
-    });
+    const { success, failure } = schemas ??= createResponseSchemas();
     const schema =
       result !== null &&
       typeof result === "object" &&

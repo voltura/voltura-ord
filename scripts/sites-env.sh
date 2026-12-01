@@ -2,7 +2,11 @@
 set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${project_root}"
 runtime_root="${SITES_RUNTIME_ROOT:-${project_root}/.sites-runtime}"
+mkdir -p -- "${runtime_root}"
+runtime_root="$(cd "${runtime_root}" && pwd)"
+export SITES_RUNTIME_ROOT="${runtime_root}"
 
 mkdir -p \
   "${runtime_root}/home" \
@@ -18,6 +22,7 @@ export XDG_CONFIG_HOME="${runtime_root}/xdg-config"
 export TMPDIR="${runtime_root}/tmp"
 export WRANGLER_WRITE_LOGS=false
 export WRANGLER_LOG_PATH="${runtime_root}/wrangler/logs"
+export WRANGLER_REGISTRY_PATH="${runtime_root}/wrangler/dev-registry"
 export MINIFLARE_REGISTRY_PATH="${runtime_root}/wrangler/registry"
 
 # The runtime may provide a global npm cache. Keep the image's read-only Sites
@@ -48,5 +53,4 @@ if [[ "$#" -eq 0 ]]; then
   exit 64
 fi
 
-cd "${project_root}"
 exec "$@"

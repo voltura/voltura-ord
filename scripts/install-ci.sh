@@ -4,7 +4,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ "${SITES_ENV_READY:-}" != "1" ]]; then
-  exec "${script_dir}/sites-env.sh" -- "$0" "$@"
+  exec bash "${script_dir}/sites-env.sh" -- bash "${script_dir}/install-ci.sh" "$@"
 fi
 
 command -v flock || {
@@ -38,12 +38,14 @@ if [[ "${actual_cache}" != "${expected_cache}" ]]; then
   echo "Expected npm cache ${expected_cache}, got ${actual_cache}." >&2
   exit 78
 fi
-touch "${HOME}/.sites-write-test" "${expected_cache}/.sites-write-test"
-rm -f "${HOME}/.sites-write-test" "${expected_cache}/.sites-write-test"
+for directory in "${HOME}" "${expected_cache}"; do
+  probe="$(mktemp "${directory}/.sites-write-test.XXXXXX")"
+  rm -f -- "${probe}"
+done
 echo "[sites] environment passed: HOME=${HOME}, cache=${expected_cache}"
 
 lock_file="${runtime_root}/install.lock"
-exec 9>"${lock_file}"
+exec 9>>"${lock_file}"
 if ! flock -n 9; then
   echo "Another dependency install is already running for ${SITES_PROJECT_ROOT}." >&2
   exit 75
@@ -71,8 +73,12 @@ seed_cache="${SITES_NPM_CACHE_SEED:-}"
 if [[ -n "${seed_cache}" && -d "${seed_cache}" ]]; then
   seed_lockfile_sha256="$(cat "${seed_cache}/.sites-lockfile-sha256" || true)"
   if [[ "${seed_lockfile_sha256}" == "${lockfile_sha256}" ]]; then
-    echo "[sites] restoring image-seeded npm cache"
-    cp -a "${seed_cache}/." "${expected_cache}/"
+    seed_marker="${expected_cache}/.sites-seed-restored"
+    if [[ ! -f "${seed_marker}" || "$(<"${seed_marker}")" != "${lockfile_sha256}" ]]; then
+      echo "[sites] restoring image-seeded npm cache"
+      cp -a --no-preserve=ownership "${seed_cache}/." "${expected_cache}/"
+      printf '%s\n' "${lockfile_sha256}" > "${seed_marker}"
+    fi
     use_seeded_cache=1
     cache_seed_result=seed_used
     echo "[sites] image cache seed matched; registry fallback remains available"
@@ -124,8 +130,9 @@ NODE
   }
 
   preflight_dir="${runtime_root}/preflight"
-  preflight_tarball="${preflight_dir}/vinext.tgz"
   mkdir -p "${preflight_dir}"
+  preflight_tarball="$(mktemp "${preflight_dir}/vinext.XXXXXX.tgz")"
+  trap 'rm -f -- "${preflight_tarball}"' EXIT
 
   echo "[sites] downloading the complete locked vinext tarball"
   curl \
@@ -155,6 +162,8 @@ if (actual !== expected) {
   throw new Error(`vinext tarball integrity mismatch for ${algorithm}`);
 }
 NODE
+  rm -f -- "${preflight_tarball}"
+  trap - EXIT
   echo "[sites] network and integrity preflight passed"
 fi
 

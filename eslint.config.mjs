@@ -10,7 +10,15 @@ const eslintConfig = defineConfig([
     // Default ignores of eslint-config-next:
     ".next/**",
     "out/**",
-    "build/**",
+    "dist/**",
+    ".wrangler/**",
+    ".sites-runtime/**",
+    ".vinext/**",
+    "work/**",
+    "outputs/**",
+    "coverage/**",
+    "!build/",
+    "!build/**",
     "next-env.d.ts",
   ]),
   {

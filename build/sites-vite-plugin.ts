@@ -4,6 +4,7 @@ import { access, cp, mkdir, rm } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { resolve } from "node:path";
 import type { Plugin } from "vite";
+import { isAuthPath, safeAuthReturn } from "../lib/auth-return.ts";
 
 const localUserId = "local_seedy";
 const localEmail = "seedy@sites.test";
@@ -11,11 +12,6 @@ const localFullName = "Seedy";
 const localCookieName = "__sites_local_auth";
 const localHosts = new Set(["localhost", "127.0.0.1", "::1"]);
 const localAddresses = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
-const authPaths = new Set([
-  "/signin-with-chatgpt",
-  "/signout-with-chatgpt",
-  "/callback",
-]);
 
 async function exists(path: string): Promise<boolean> {
   try {
@@ -30,15 +26,8 @@ async function exists(path: string): Promise<boolean> {
 }
 
 export function sites({ mockAuth = true } = {}): Plugin {
-  let root = process.cwd();
-  let command: "build" | "serve" = "build";
-
   return {
     name: "sites",
-    configResolved(config) {
-      root = config.root;
-      command = config.command;
-    },
     configureServer(server) {
       if (!mockAuth) return;
       const secure = Boolean(server.config.server.https);
@@ -59,7 +48,7 @@ export function sites({ mockAuth = true } = {}): Plugin {
           );
           url = new URL(request.url ?? "/", authority);
         } catch {
-          if (authPaths.has((request.url ?? "/").split("?")[0])) {
+          if (isAuthPath((request.url ?? "/").split("?")[0])) {
             respond(response, 403);
           } else {
             next();
@@ -75,7 +64,7 @@ export function sites({ mockAuth = true } = {}): Plugin {
           !localAddresses.has(request.socket.remoteAddress ?? "") ||
           url.origin !== authority.origin
         ) {
-          if (authPaths.has(url.pathname)) respond(response, 403);
+          if (isAuthPath(url.pathname)) respond(response, 403);
           else next();
           return;
         }
@@ -97,13 +86,14 @@ export function sites({ mockAuth = true } = {}): Plugin {
           }
         }
 
-        if (url.pathname === "/callback") {
+        const pathname = url.pathname.replace(/\/+$/, "");
+        if (pathname === "/callback") {
           respond(response, 501);
           return;
         }
 
-        const signIn = url.pathname === "/signin-with-chatgpt";
-        const signOut = url.pathname === "/signout-with-chatgpt";
+        const signIn = pathname === "/signin-with-chatgpt";
+        const signOut = pathname === "/signout-with-chatgpt";
         if (!signIn && !signOut) {
           if (signInCookies.length === 1 && signInCookies[0] === "1") {
             setHeader(request, "oai-authenticated-user-id", localUserId);
@@ -159,7 +149,7 @@ export function sites({ mockAuth = true } = {}): Plugin {
         response.setHeader("Cache-Control", "private, no-store");
         response.setHeader(
           "Location",
-          safeReturn(url.searchParams.get("return_to")),
+          safeAuthReturn(url.searchParams.get("return_to")),
         );
         response.setHeader(
           "Set-Cookie",
@@ -170,22 +160,20 @@ export function sites({ mockAuth = true } = {}): Plugin {
         response.end();
       });
     },
-    async closeBundle() {
-      if (command !== "build") return;
+    buildApp: {
+      order: "post",
+      async handler({ config }) {
+        const outputDirectory = resolve(config.root, config.build.outDir, ".openai");
+        const hostingConfig = resolve(config.root, ".openai", "hosting.json");
+        const drizzleSource = resolve(config.root, "drizzle");
 
-      const outputDirectory = resolve(root, "dist", ".openai");
-      const hostingConfig = resolve(root, ".openai", "hosting.json");
-      const drizzleSource = resolve(root, "drizzle");
-
-      await rm(outputDirectory, { recursive: true, force: true });
-      await mkdir(outputDirectory, { recursive: true });
-
-      await cp(hostingConfig, resolve(outputDirectory, "hosting.json"));
-      if (await exists(drizzleSource)) {
-        await cp(drizzleSource, resolve(outputDirectory, "drizzle"), {
-          recursive: true,
-        });
-      }
+        await rm(outputDirectory, { recursive: true, force: true });
+        await mkdir(outputDirectory, { recursive: true });
+        await cp(hostingConfig, resolve(outputDirectory, "hosting.json"));
+        if (await exists(drizzleSource)) {
+          await cp(drizzleSource, resolve(outputDirectory, "drizzle"), { recursive: true });
+        }
+      },
     },
   };
 }
@@ -213,18 +201,4 @@ function respond(response: ServerResponse, status: number): void {
   response.statusCode = status;
   response.setHeader("Cache-Control", "private, no-store");
   response.end();
-}
-
-function safeReturn(value: string | null): string {
-  if (!value?.startsWith("/") || value.startsWith("//")) return "/";
-
-  try {
-    const url = new URL(value, "http://localhost");
-    if (url.origin !== "http://localhost" || authPaths.has(url.pathname)) {
-      return "/";
-    }
-    return `${url.pathname}${url.search}${url.hash}`;
-  } catch {
-    return "/";
-  }
 }

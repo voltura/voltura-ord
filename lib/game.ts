@@ -45,15 +45,36 @@ const bonusCells: Record<Exclude<Bonus, "">, number[][]> = {
 };
 for (const [bonus, cells] of Object.entries(bonusCells)) for (const [r,c] of cells) BONUSES[r*15+c] = bonus as Bonus;
 
+const UINT32_RANGE = 2 ** 32;
+function boundedRandom(max: number, draw: () => number) {
+  const limit = Math.floor(UINT32_RANGE / max) * max;
+  let value: number;
+  do { value = draw(); } while (value >= limit);
+  return value % max;
+}
 export function randomInt(max: number): number {
-  const limit = Math.floor(0x100000000 / max) * max;
-  const value = new Uint32Array(1);
-  do { crypto.getRandomValues(value); } while (value[0] >= limit);
-  return value[0] % max;
+  if (!Number.isInteger(max) || max < 1 || max > UINT32_RANGE) {
+    throw new RangeError("Random bound must be an integer from 1 to 2^32");
+  }
+  const buffer = new Uint32Array(1);
+  return boundedRandom(max, () => crypto.getRandomValues(buffer)[0]);
 }
 export function shuffle<T>(items: T[]): T[] {
   const result = [...items];
-  for (let i = result.length-1; i > 0; i--) { const j = randomInt(i+1); [result[i], result[j]] = [result[j], result[i]]; }
+  if (result.length < 2) return result;
+  const buffer = new Uint32Array(Math.min(256, result.length - 1));
+  let cursor = buffer.length;
+  const draw = () => {
+    if (cursor === buffer.length) {
+      crypto.getRandomValues(buffer);
+      cursor = 0;
+    }
+    return buffer[cursor++];
+  };
+  for (let i = result.length-1; i > 0; i--) {
+    const j = boundedRandom(i+1, draw);
+    [result[i], result[j]] = [result[j], result[i]];
+  }
   return result;
 }
 export function newGame(id: string, name: string, dictionaryVersion: string): Game {
@@ -70,6 +91,11 @@ function adjacent(index: number): number[] {
   const r = Math.floor(index/15), c = index%15;
   return [r>0?index-15:-1,r<14?index+15:-1,c>0?index-1:-1,c<14?index+1:-1].filter(i=>i>=0);
 }
+export function jokerLetter(input: unknown): string | undefined {
+  if (typeof input !== "string" || input.length > 2) return undefined;
+  const letter = input.normalize("NFC");
+  if (letter.length === 1 && /^[A-Za-zÅÄÖåäö]$/.test(letter)) return letter.toUpperCase();
+}
 export function evaluate(board: (BoardTile|null)[], rack: Tile[], placements: Placement[], validWord?: (word:string)=>boolean) {
   if (!placements.length || placements.length>8) throw new GameError("Lägg ut minst en bricka, högst åtta.");
   const ids = new Set<string>(), cells = new Set<number>(), next = [...board];
@@ -78,31 +104,32 @@ export function evaluate(board: (BoardTile|null)[], rack: Tile[], placements: Pl
     if (cells.has(p.index) || board[p.index]) throw new GameError("Rutan är redan upptagen.",[p.index]);
     const tile = rack.find(t=>t.id===p.tileId);
     if (!tile || ids.has(p.tileId)) throw new GameError("Använd bara brickorna i ditt ställ.");
-    const letter = tile.letter || p.letter?.normalize("NFC").toUpperCase();
+    const letter = tile.letter || jokerLetter(p.letter);
     if (!letter || letter.length!==1 || !ALPHABET.includes(letter)) throw new GameError("Välj en bokstav för jokern.",[p.index]);
     next[p.index] = {...tile, letter, blank:tile.letter===""};
     cells.add(p.index); ids.add(p.tileId);
   }
-  const indices = [...cells], sameRow = indices.every(i=>Math.floor(i/15)===Math.floor(indices[0]/15)), sameCol = indices.every(i=>i%15===indices[0]%15);
+  const indices = [...cells].sort((a,b)=>a-b), sameRow = indices.every(i=>Math.floor(i/15)===Math.floor(indices[0]/15)), sameCol = indices.every(i=>i%15===indices[0]%15);
   if (!sameRow && !sameCol) throw new GameError("Lägg brickorna i samma rad eller kolumn.",indices);
   if (indices.length>1) {
     const step = sameRow?1:15;
-    for (let i=Math.min(...indices);i<=Math.max(...indices);i+=step) if(!next[i]) throw new GameError("Det får inte finnas tomma rutor i ordet.",indices);
+    const gaps: number[] = [];
+    for (let i=indices[0]; i<=indices[indices.length-1]; i+=step) if(!next[i]) gaps.push(i);
+    if (gaps.length) throw new GameError("Det får inte finnas tomma rutor i ordet.",gaps);
   }
   if (board.every(t=>!t)) {
-    if (!cells.has(112)) throw new GameError("Första ordet måste täcka stjärnan i mitten.",indices);
+    if (!cells.has(112)) throw new GameError("Första ordet måste täcka stjärnan i mitten.",[112]);
   } else if (!indices.some(i=>adjacent(i).some(j=>board[j]))) {
     throw new GameError("Anslut ordet till minst en utlagd bokstav.",indices);
   }
-  const words: Word[] = [], seen = new Set<string>();
-  for (const index of indices) for (const step of [1,15]) {
+  const words: Word[] = [];
+  function collectWord(index: number, step: number) {
     let start = index;
     const canStep = (from:number,to:number) => to>=0 && to<225 && (step===15 || Math.floor(from/15)===Math.floor(to/15));
     while(canStep(start,start-step) && next[start-step]) start-=step;
     const wordCells:number[] = [];
     for (let i=start; i<225 && next[i] && canStep(start,i); i+=step) wordCells.push(i);
-    if(wordCells.length<2) continue;
-    const key=`${start}:${step}`; if(seen.has(key)) continue; seen.add(key);
+    if(wordCells.length<2) return;
     let sum=0, multiplier=1;
     for(const i of wordCells) {
       const b=cells.has(i)?BONUSES[i]:"";
@@ -111,39 +138,55 @@ export function evaluate(board: (BoardTile|null)[], rack: Tile[], placements: Pl
     }
     words.push({text:wordCells.map(i=>next[i]!.letter).join(""),score:sum*multiplier,cells:wordCells});
   }
+  const mainStep = sameRow ? 1 : SIZE;
+  collectWord(indices[0], mainStep);
+  for (const index of indices) collectWord(index, mainStep === 1 ? SIZE : 1);
   if (!words.length) throw new GameError("Bilda ett ord med minst två bokstäver.",indices);
   if(validWord) {
-    const invalid = words.filter(w=>!validWord(w.text));
-    if(invalid.length) throw new GameError(`${invalid.map(w=>w.text).join(", ")} finns inte i spelets ordlista.`,[...new Set(invalid.flatMap(w=>w.cells))]);
+    const spellings = new Set(words.map(w=>w.text));
+    const invalid = new Set([...spellings].filter(text=>!validWord(text)));
+    if(invalid.size) {
+      const badCells = words.filter(w=>invalid.has(w.text)).flatMap(w=>w.cells);
+      throw new GameError(`${[...invalid].join(", ")} finns inte i spelets ordlista.`,[...new Set(badCells)]);
+    }
   }
   const bonus = placements.length===8?50:0;
   return {board:next,words,bonus,score:words.reduce((sum,w)=>sum+w.score,0)+bonus,cells:indices};
 }
 export function applyAction(original: Game, player:number, action:Action, validWord:(word:string)=>boolean, at=new Date().toISOString()): Game {
   // Check idempotency before version/turn: a retry after a lost response is harmless.
-  if(original.history.some(m=>m.id===action.id && m.player===player)) return original;
+  const previous = original.history.findLast(m=>m.id===action.id);
+  if (previous) {
+    // Older histories allowed the same ID for both players.
+    const own = previous.player === player ? previous : original.history.findLast(m=>m.id===action.id && m.player===player);
+    if (own?.kind !== action.kind) throw new GameError("Dragets ID används redan.");
+    return original;
+  }
   if(original.status!=="playing") throw new GameError(original.status==="waiting"?"Vänta tills din medspelare har anslutit.":"Matchen är avslutad.");
   if(original.version!==action.version) throw new GameError("Brädet har uppdaterats. Hämta det senaste läget och försök igen.");
   if(original.turn!==player) throw new GameError("Det är din medspelares tur.");
-  const game = structuredClone(original), rack=game.racks[player];
+  // Apply a turn without cloning all past moves, word coordinates and board tiles.
+  const game: Game = {...original, racks:[...original.racks], scores:[...original.scores]};
+  const rack = original.racks[player];
   const move: Move = {id:action.id,player,kind:action.kind,words:[],score:0,bonus:0,cells:[],at};
   if(action.kind==="play") {
     const result=evaluate(game.board,rack,action.placements || [],validWord);
     game.board=result.board; Object.assign(move,{words:result.words,score:result.score,bonus:result.bonus,cells:result.cells});
     const used=new Set((action.placements || []).map(p=>p.tileId));
-    game.racks[player]=rack.filter(t=>!used.has(t.id));
-    game.racks[player].push(...game.bag.splice(0,8-game.racks[player].length));
+    const kept = rack.filter(t=>!used.has(t.id)), drawCount = 8 - kept.length;
+    game.racks[player]=[...kept, ...original.bag.slice(0,drawCount)];
+    game.bag=original.bag.slice(drawCount);
     game.scores[player]+=result.score; game.scoreless=0;
   } else if(action.kind==="exchange") {
     const ids=action.tileIds || [];
     if(!ids.length || new Set(ids).size!==ids.length || ids.some(id=>!rack.some(t=>t.id===id))) throw new GameError("Välj vilka brickor du vill byta.");
     if(ids.length>game.bag.length) throw new GameError(`Det finns bara ${game.bag.length} brickor kvar i påsen.`);
     const returned=rack.filter(t=>ids.includes(t.id));
-    game.racks[player]=[...rack.filter(t=>!ids.includes(t.id)),...game.bag.splice(0,ids.length)];
-    game.bag=shuffle([...game.bag,...returned]); game.scoreless++;
+    game.racks[player]=[...rack.filter(t=>!ids.includes(t.id)),...original.bag.slice(0,ids.length)];
+    game.bag=shuffle([...original.bag.slice(ids.length),...returned]); game.scoreless++;
   } else if(action.kind==="pass") game.scoreless++;
   else throw new GameError("Okänt drag.");
-  game.history.push(move); game.version++; game.turn=1-player;
+  game.history=[...original.history,move]; game.version++; game.turn=1-player;
   const empty=game.bag.length===0 && game.racks[player].length===0;
   if(empty || game.scoreless>=6) {
     const remaining=game.racks.map(r=>r.reduce((s,t)=>s+t.points,0));

@@ -55,11 +55,50 @@ assert.equal((await a.call('/api/player')).code,code);
 assert.equal((await stranger.call(`/api/games/${next1.id}`,undefined,200,{Authorization:`Bearer ${link.token}`})).me,0);
 // New export invitations work on synced devices, but cannot read private tiles.
 const second=randomUUID();await a.call('/api/games',{id:second,name:'Anna',playerToken:token(),inviteToken:token()},201);
-const exported=await phone.call('/api/player',{op:'link',id:second});assert.ok(exported.invite);
+const exported=await phone.call('/api/player',{op:'link',id:second});assert.ok(exported.invite);assert.deepEqual(await phone.call('/api/player',{op:'link',id:second}),exported);
 await stranger.call(`/api/games/${second}`,undefined,403,{Authorization:`Bearer ${exported.invite}`});
 await stranger.call(`/api/games/${second}`,{op:'join',name:'Bo',playerToken:token(),inviteToken:exported.invite});
 assert.equal((await replacement.call('/api/player')).matches.length,1,'replacement gets only this pair, not all host games');
 const rateClient=client();await rateClient.call('/api/player',{op:'init'});
-let limited=false;for(let i=0;i<15;i++){const r=await fetch(base+'/api/player',{method:'POST',headers:{'Content-Type':'application/json',Cookie:rateClient.cookie,'cf-connecting-ip':'rate-'+code},body:JSON.stringify({op:'connect',code:'00000000',name:'Test'})});const v=await r.json();if(v.error?.includes('Vänta en liten stund')){limited=true;break;}}
+let limited=false;for(let i=0;i<15;i++){const r=await fetch(base+'/api/player',{method:'POST',headers:{'Content-Type':'application/json',Cookie:rateClient.cookie,'cf-connecting-ip':'rate-'+code},body:JSON.stringify({op:'connect',code:'00000000',name:'Test'})});const v=await r.json();if(v.error?.includes('Vänta en liten stund')){assert.equal(r.status,429);assert.ok(Number(r.headers.get("retry-after"))>0);limited=true;break;}}
 assert.ok(limited,'short codes have server-side throttling');
 console.log('Player hub passed: persistent code, owner approval, separate seats, device transfer, partner recovery, root match list, cookie recovery, rematch sync, scoped links, CSRF, forged identity, throttling.');
+const wrongHeader=await a.call("/api/games/"+id,undefined,403,{Authorization:"Basic other"});
+assert.ok(wrongHeader.error);
+const d1=client(),d2=client(),d3=client();
+for(const c of [d1,d2,d3])await c.call("/api/player",{op:"init"});
+const newCode=String(randomInt(10000000,99999999));
+await d2.call("/api/player",{op:"code",code:newCode});
+const asks=await Promise.all(Array.from({length:3},()=>d1.call("/api/player",{op:"connect",name:"Nya mobilen",code})));
+assert.equal(new Set(asks.map(x=>x.id)).size,1);
+const superseding=await d1.call("/api/player",{op:"connect",name:"Annan värd",code:newCode});
+assert.equal((await d1.call("/api/player")).outgoing.id,superseding.id);
+assert.equal((await a.call("/api/player")).incoming.some(x=>x.id===asks[0].id),false);
+await a.call("/api/player",{op:"approve",kind:"device",id:asks[0].id},409);
+await d1.call("/api/player",{op:"logout"});
+await d1.call("/api/player",{op:"logout"});
+await d2.call("/api/player",{op:"approve",kind:"device",id:superseding.id},404);
+assert.equal((await d2.call("/api/player")).incoming.length,0);
+const isolated=randomUUID();
+await d2.call("/api/games",{id:isolated,playerToken:p0,inviteToken:token(),name:"Annat spel"},201);
+assert.equal((await a.call("/api/player")).matches.some(x=>x.id===isolated),false);
+await stranger.call("/api/games/"+isolated,undefined,403,{Authorization:"Bearer "+link.token});
+await d3.call("/api/player",{op:"import",matches:[{id,token:link.token},{id:isolated,token:token()}]});
+assert.equal((await d3.call("/api/player")).matches[0].id,next1.id);
+assert.equal((await d3.call("/api/player")).matches.length,1);
+const own=(await d2.call("/api/player")).matches[0];assert.equal(own.status,"waiting");assert.equal(own.myTurn,false);
+// Explicit seat capabilities may both be present in one profile. Each card opens the corresponding rack.
+await d3.call("/api/games",{id:randomUUID(),playerToken:token(),inviteToken:token(),name:"Annas andra match"},201);
+const dualId=randomUUID(),dualInvite=token();
+await d3.call("/api/games",{id:dualId,playerToken:token(),inviteToken:dualInvite,name:"Hemmaspelare"},201);
+await d3.call("/api/games/"+dualId,{op:"join",inviteToken:dualInvite,playerToken:token(),name:"Bortaspelare"});
+const dual=(await d3.call("/api/player")).matches.filter(m=>m.id===dualId);
+assert.deepEqual(dual.map(m=>m.me),[0,1]);
+for(const m of dual){
+ const grant=await d3.call("/api/player",{op:"link",id:dualId,me:m.me});
+ const view=await d3.call("/api/games/"+dualId,undefined,200,{Authorization:"Bearer "+grant.token});
+ assert.equal(view.me,m.me);assert.equal(view.players[view.me],m.name);
+}
+await b.call("/api/player",{op:"link",id,me:0},403);
+await d3.call("/api/player",{op:"link",id:dualId,me:2},400);
+console.log("Player request correlation, supersession, logout, seat isolation and duplicate-seat listing passed.");

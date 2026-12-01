@@ -43,6 +43,13 @@
   ],
   "exclude": [
     "node_modules",
-    "examples"
+    "dist",
+    ".sites-runtime",
+    ".wrangler",
+    ".vinext",
+    "work",
+    "outputs",
+    "coverage",
+    "out"
   ]
 }

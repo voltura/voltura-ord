@@ -18,6 +18,7 @@ const uncertain = {
   message:
     "The app did not return a confirmed result. The action may have completed; check before trying again.",
 };
+const invalid = { status: "invalid_request", message: "Invalid connector request." };
 
 // A development-only adapter. The shared project directory connects the preview
 // process to its owning agent even when they use different network namespaces.
@@ -56,10 +57,14 @@ export function connectorPreview() {
               ".env.*",
               "*.{crt,pem}",
               "**/.git/**",
+              ".dev.vars*",
+              "**/.wrangler/**",
               "**/.sites-runtime/**",
+              "**/work/**",
+              "**/outputs/**",
             ],
           },
-          watch: { ignored: ["**/.sites-runtime/**"] },
+          watch: { ignored: ["**/.sites-runtime/**", "**/.wrangler/**", "**/work/**", "**/outputs/**"] },
         },
       };
     },
@@ -81,21 +86,25 @@ export function connectorPreview() {
       }
       // Auxiliary Workers load before Vite starts listening. strictPort keeps
       // this configured address stable when the server opens its socket.
-      const url = `http://127.0.0.1:${server.config.server.port}${endpoint}`;
-      const contextUrl = `http://127.0.0.1:${server.config.server.port}${contextEndpoint}`;
+      const { host, port } = server.config.server;
+      const address = host === "::1" ? "[::1]" : host === "localhost" ? "localhost" : "127.0.0.1";
+      const url = `http://${address}:${port}${endpoint}`;
+      const contextUrl = `http://${address}:${port}${contextEndpoint}`;
       return `export default { async getContext() {
         try {
           const response = await fetch(${JSON.stringify(contextUrl)}, {
             headers: { "X-Sites-Preview": ${JSON.stringify(bridgeToken)} }
           });
-          return response.json();
+          return await response.json();
         } catch { return { status: "upstream_error" }; }
       }, async invoke(connectorId, actionName, args) {
-        const response = await fetch(${JSON.stringify(url)}, {
-          method: "POST", headers: { "Content-Type": "application/json", "X-Sites-Preview": ${JSON.stringify(bridgeToken)} },
-          body: JSON.stringify({connectorId, actionName, arguments: args})
-        });
-        return response.json();
+        try {
+          const response = await fetch(${JSON.stringify(url)}, {
+            method: "POST", headers: { "Content-Type": "application/json", "X-Sites-Preview": ${JSON.stringify(bridgeToken)} },
+            body: JSON.stringify({connectorId, actionName, arguments: args})
+          });
+          return await response.json();
+        } catch { return ${JSON.stringify(uncertain)}; }
       } };`;
     },
     configureServer(vite) {
@@ -149,11 +158,18 @@ export function connectorPreview() {
         let submitted = false;
         try {
           const session = await readSession();
-          const raw = await getRawBody(req, { limit: 65536 });
-          const call = JSON.parse(
-            new TextDecoder("utf-8", { fatal: true }).decode(raw),
-          );
-          const body = JSON.stringify(call);
+          let body;
+          try {
+            const raw = await getRawBody(req, { limit: 65536 });
+            body = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+            JSON.parse(body);
+          } catch (error) {
+            req.resume();
+            res.statusCode = error.statusCode === 413 ? 413 : 400;
+            res.end(JSON.stringify(invalid));
+            return;
+          }
+          if (res.destroyed) return;
           const directory = path.join(root, session.id);
           const id = randomUUID();
           requestPath = path.join(directory, `${id}.request`);
@@ -167,7 +183,8 @@ export function connectorPreview() {
             session.expiresAt ?? Infinity,
             Date.now() + session.timeoutMs + 2000,
           );
-          while (Date.now() < deadline) {
+          let waitMs = 25;
+          while (!res.destroyed && Date.now() < deadline) {
             try {
               res.end(await readFile(responsePath));
               return;
@@ -177,7 +194,8 @@ export function connectorPreview() {
               // the configured provider deadline is several minutes away.
               await access(directory);
             }
-            await delay(50);
+            await delay(Math.min(waitMs, Math.max(0, deadline - Date.now())));
+            waitMs = Math.min(250, waitMs * 2);
           }
           res.end(JSON.stringify(uncertain));
         } catch {
@@ -186,7 +204,7 @@ export function connectorPreview() {
           req.resume();
           res.end(JSON.stringify(submitted ? uncertain : unavailable));
         } finally {
-          await Promise.all(
+          await Promise.allSettled(
             [requestPath, requestPath && `${requestPath}.tmp`, responsePath]
               .filter(Boolean)
               .map((file) => rm(file, { force: true })),

@@ -29,6 +29,13 @@
       "when": 1792582144390,
       "tag": "0003_regular_goliath",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796083851148,
+      "tag": "0004_player_queries",
+      "breakpoints": true
     }
   ]
 }

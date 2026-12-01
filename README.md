@@ -12,25 +12,35 @@ projektet används i Sites. För fristående utveckling:
 ```sh
 npm ci
 npm run build
-node --import ./scripts/sites-env.mjs ./node_modules/wrangler/bin/wrangler.js d1 execute DB --local --config dist/server/wrangler.json --persist-to .wrangler/state --file drizzle/0000_overrated_spirit.sql
+npm run db:migrate
 npm run dev -- --port 5173
 ```
 
-Applicera SQL-filen endast en gång på en ny lokal databas. `npm start -- --port
-5174` kör den färdigbyggda Workern mot samma lokala databas. Se
+På en ny lokal databas applicerar `db:migrate` alla migrationer från det senaste
+bygget. Senare körningar hoppar över redan registrerade migrationer. För en äldre
+lokal databas som migrerats manuellt, fortsätt applicera enbart saknade SQL-filer
+i nummerordning. `npm start -- --port 5174` kör den färdigbyggda Workern mot
+samma lokala databas. Se
 [starterdokumentationen](docs/STARTER.md) för körprofiler och övrig infrastruktur.
 
 ## Kontrollera
 
 ```sh
 npm run check
+npm run lint
 npm test
 npm run test:api
+npm run test:players
+npm run test:push
+npm run test:browser
 ```
 
-API-testet kräver en startad lokal server på port 5173. Sätt `TEST_BASE_URL` för
-en annan lokal port. Testet skapar egna matcher och vägrar köra mot internet.
+Integrationstesterna använder en startad lokal server på port 5173. Sätt
+`TEST_BASE_URL` för en annan lokal port. De skapar egna provspelare och matcher.
+Webbläsartestet kör två separata spelare i Chrome. För push-testet behövs
+lokala utvecklingsnycklar enligt avsnittet Notiser.
 Se [verifieringsrapporten](docs/VERIFICATION.md) för webbläsartester och begränsningar.
+De 250 rättningarna och deras kontroller finns i [den numrerade genomgången](docs/FIXES-250.md).
 
 ## Struktur och sparning
 
@@ -95,8 +105,8 @@ Notiser är leveransförsök: telefonens nätverk, Fokus och notisinställningar
 den faktiska visningen.
 
 Lokal utveckling: kör `node scripts/prepare-push.mjs` en gång för att skapa
-ignorerade `.dev.vars`. Applicera migration `0003_regular_goliath.sql` på den
-lokala databasen. De två variabelnamnen är `ORD_PUSH_PUBLIC_KEY` och
+ignorerade `.dev.vars`. Uppdatera databasen enligt anvisningarna ovan.
+De två variabelnamnen är `ORD_PUSH_PUBLIC_KEY` och
 `ORD_PUSH_PRIVATE_KEY`. I produktion ska de konfigureras som Sites-runtimevärden
 (privatnyckeln som hemlighet) före publicering. Behåll samma nyckelpar mellan
 versioner; byt inte nycklar vid varje bygge. Inget Apple-utvecklarkonto behövs.

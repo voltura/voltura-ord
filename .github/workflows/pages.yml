@@ -2,27 +2,42 @@ name: Publish product site
 on:
   push:
     branches: [main]
-    paths: ['product-site/**', '.github/workflows/pages.yml']
+    paths: ['product-site/**', '.github/workflows/pages.yml', '.github/scripts/check-product-site.py']
+  pull_request:
+    paths: ['product-site/**', '.github/workflows/pages.yml', '.github/scripts/check-product-site.py']
   workflow_dispatch:
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+
+permissions: {}
 concurrency:
-  group: github-pages
-  cancel-in-progress: true
+  group: product-pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  deploy:
+  verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/check-product-site.py
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          path: product-site
+
+  deploy:
+    needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: product-site
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4

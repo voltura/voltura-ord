@@ -97,8 +97,8 @@ export function createPreviewBinding({ tools, ...options }) {
       const invoke = grants.get(
         JSON.stringify([call.connectorId, call.actionName]),
       );
-      if (!invoke || remaining === 0) return reply(failure("tool_not_allowed"));
-      if (active >= maxConcurrent) return reply(failure("rate_limited"));
+      if (!invoke) return reply(failure("tool_not_allowed"));
+      if (remaining === 0 || active >= maxConcurrent) return reply(failure("rate_limited"));
       active++;
       remaining--;
       let deadline;
@@ -126,12 +126,12 @@ export function createPreviewBinding({ tools, ...options }) {
         ]);
         if (ended.signal.aborted || Date.now() >= expiresAt)
           return reply(failure("upstream_error"));
-        if (
-          new TextEncoder().encode(JSON.stringify(result)).byteLength >
-          8 * 1024 * 1024
-        )
+        const body = JSON.stringify(result);
+        if (Buffer.byteLength(body, "utf8") > 8 * 1024 * 1024)
           return reply(failure("upstream_error"));
-        return reply(result);
+        return new Response(body, {
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        });
       } catch {
         return reply(failure("upstream_error"));
       } finally {

@@ -40,7 +40,10 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="sv">
-      <body className="antialiased">{children}</body>
+      <head>
+        <link rel="preload" href="/fonts/dm-sans-400.woff2" as="font" type="font/woff2" crossOrigin="anonymous" />
+      </head>
+      <body>{children}</body>
     </html>
   );
 }

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createECDH,createDecipheriv,hkdfSync,randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readFileSync,readdirSync } from 'node:fs';
 import { deliverWord,isPushEndpoint,notificationFor,sendPush } from '../lib/push-delivery.ts';
 
 const vapidKey=createECDH('prime256v1');vapidKey.generateKeys();
@@ -15,10 +15,10 @@ const move={id:'move-1',player:0,kind:'play',words:[{text:'RÅT',score:9,cells:[
 const game={id:'11111111-1111-4111-8111-111111111111',players:['Joakim','Berit'],turn:1,status:'playing'};
 function storage(){
  const sql=new DatabaseSync(':memory:');
- sql.exec('CREATE TABLE ord_devices(id TEXT PRIMARY KEY,player_id TEXT);CREATE TABLE ord_seats(player_id TEXT,seat_hash TEXT);');
- sql.exec(readFileSync(new URL('../drizzle/0003_regular_goliath.sql',import.meta.url),'utf8'));
+ const migrations=new URL('../drizzle/',import.meta.url);
+ for(const name of readdirSync(migrations).filter(name=>name.endsWith('.sql')).sort())sql.exec(readFileSync(new URL(name,migrations),'utf8'));
  sql.exec("INSERT INTO ord_devices VALUES ('anna-phone','anna'),('berit-phone','berit'),('stranger-phone','stranger');INSERT INTO ord_seats VALUES ('anna','actor-seat'),('berit','recipient-seat'),('stranger','unrelated-seat');");
- const database={prepare(query){const statement={args:[],bind(...args){this.args=args;return this;},async all(){return {results:sql.prepare(query).all(...this.args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...this.args).changes)}};}};return statement;},async batch(statements){return Promise.all(statements.map(s=>s.run()));}};
+ const database={prepare(query){const statement={args:[],bind(...args){this.args=args;return this;},async all(){return {results:sql.prepare(query).all(...this.args)};},async first(){return sql.prepare(query).get(...this.args) ?? null;},async run(){return {meta:{changes:Number(sql.prepare(query).run(...this.args).changes)}};}};return statement;},async batch(statements){return Promise.all(statements.map(s=>s.run()));}};
  for(const id of ['anna-phone','berit-phone','stranger-phone']){
   sql.prepare('INSERT INTO ord_push_subscriptions VALUES (?,?,?,?)').run(id,id,'https://ord.voltura.se',JSON.stringify(subscription(id).subscription));
  }
@@ -63,4 +63,143 @@ test('passes, exchanges and a profile owning both seats do not generate word ale
  await deliverWord(database,game,{...move,kind:'exchange'},'recipient-seat','actor-seat',vapid,transport);
  sql.exec("INSERT INTO ord_seats VALUES ('berit','actor-seat')");
  await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,transport);assert.equal(sent,0);sql.close();
+});
+
+test('invalid, off-curve and browser-expired subscriptions are removed before any network request',async()=>{
+ for(const invalid of ['{',JSON.stringify({...subscription().subscription,expirationTime:Date.now()-1}),JSON.stringify({...subscription().subscription,keys:{auth:randomBytes(16).toString('base64url'),p256dh:Buffer.concat([Buffer.from([4]),Buffer.alloc(64)]).toString('base64url')}})]){
+  const {sql,database}=storage();
+  sql.prepare("UPDATE ord_push_subscriptions SET subscription=? WHERE id='berit-phone'").run(invalid);
+  let count=0;await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,async()=>{count++;return new Response();});
+  assert.equal(count,0);assert.equal(sql.prepare("SELECT count(*) n FROM ord_push_subscriptions WHERE id='berit-phone'").get().n,0);
+  sql.close();
+ }
+});
+test('stale move replays are silent and old delivery receipts expire',async()=>{
+ const {sql,database}=storage();
+ sql.exec("INSERT INTO ord_push_deliveries VALUES ('old','berit-phone',0)");
+ let count=0;const transport=async()=>{count++;return new Response();};
+ await deliverWord(database,game,{...move,at:new Date(Date.now()-86401000).toISOString()},'recipient-seat','actor-seat',vapid,transport);
+ assert.equal(count,0);
+ await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,transport);
+ assert.equal(sql.prepare("SELECT count(*) n FROM ord_push_deliveries WHERE event_id='old'").get().n,0);assert.equal(count,1);
+ sql.close();
+});
+test('bounded retry respects Retry-After, rate limits and recipient changes',async()=>{
+ for(const [status,header,expect] of [[429,'0',2],[408,'0',2],[503,'90',1],[403,'0',1]]){
+  const {sql,database}=storage();let count=0;
+  await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,async()=>new Response(null,{status:++count===1?status:201,headers:{'Retry-After':header}}));
+  assert.equal(count,expect);sql.close();
+ }
+ const {sql,database}=storage();let count=0;
+ await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,async()=>{
+  count++;sql.exec("DELETE FROM ord_devices WHERE id='berit-phone'");return new Response(null,{status:503,headers:{'Retry-After':'0'}});
+ });
+ assert.equal(count,1);sql.close();
+});
+test('provider cleanup preserves newer subscription keys saved during delivery',async()=>{
+ const {sql,database}=storage(),fresh=JSON.stringify(subscription().subscription);
+ await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,async()=>{
+  sql.prepare("UPDATE ord_push_subscriptions SET subscription=? WHERE id='berit-phone'").run(fresh);return new Response(null,{status:410});
+ });
+ assert.equal(sql.prepare("SELECT subscription FROM ord_push_subscriptions WHERE id='berit-phone'").get().subscription,fresh);sql.close();
+});
+test('accepted sends survive response body cleanup errors and collapse queued words by match',async()=>{
+ const {sql,database}=storage();let sends=0;
+ await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,async(url,request)=>{
+  sends++;assert.equal(request.headers.topic,game.id.replaceAll('-',''));
+  return new Response(new ReadableStream({cancel(){throw Error('stream interrupted');}}),{status:201});
+ });
+ assert.equal(sends,1);assert.equal(sql.prepare('SELECT count(*) n FROM ord_push_deliveries').get().n,1);
+ sql.close();
+});
+test('large recipient lists bound concurrent push requests and still reach every device',async()=>{
+ const {sql,database}=storage();
+ for(let i=0;i<11;i++){
+  const id='extra-'+i;sql.prepare("INSERT INTO ord_devices VALUES (?,'berit')").run(id);
+  sql.prepare('INSERT INTO ord_push_subscriptions VALUES (?,?,?,?)').run(id,id,'https://ord.voltura.se',JSON.stringify(subscription(id).subscription));
+ }
+ let sends=0,active=0,peak=0;
+ await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,async()=>{
+  sends++;peak=Math.max(peak,++active);await new Promise(resolve=>setTimeout(resolve,10));active--;return new Response();
+ });
+ assert.equal(sends,12);assert.ok(peak>1 && peak<=4);sql.close();
+});
+
+test('completed delivery replay skips processing subscriptions already claimed',async()=>{
+ const {sql,database}=storage();
+ await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,async()=>new Response());
+ const prepare=database.prepare,selected=[];
+ database.prepare=function(query){
+  const stmt=prepare(query);
+  if(query.includes('SELECT p.id,p.subscription')){const all=stmt.all;stmt.all=async function(){const rows=await all.call(this);selected.push(rows.results.length);return rows;};}
+  return stmt;
+ };
+ await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,async()=>{throw Error('Replay should be deduplicated');});
+ assert.deepEqual(selected,[0]);sql.close();
+});
+
+test('device settings keep a failed browser unsubscribe disabled and repair key rotation only after a tap',async t=>{
+ const bus=new EventTarget(), data=subscription().subscription;
+ let current=null,server=null,registers=0,unsubFails=false,subscribes=0,posts=0;
+ const registration={pushManager:{
+  async getSubscription(){return current;},
+  async subscribe({applicationServerKey}){
+   subscribes++;current={...data,options:{applicationServerKey:applicationServerKey.buffer},toJSON:()=>data,unsubscribe:async()=>{
+    if(unsubFails)return false;current=null;return true;
+   }};return current;
+  },
+ }};
+ let key=vapid.publicKey;
+ const permission={permission:'granted'};
+ const fakeGlobals={
+  window:Object.assign(bus,{PushManager:function(){},Notification:permission}),
+  navigator:{platform:'test',userAgent:'test',serviceWorker:{ready:Promise.resolve(registration),getRegistration:async()=>registration,register:async()=>{registers++;return registration;}}},
+  matchMedia:()=>({matches:false}),isSecureContext:true,Notification:permission,
+  fetch:async(_url,init)=>{
+   const body=init.body && JSON.parse(init.body);
+   if(body){posts++;server=body.op==='disable'?null:body.subscription;return Response.json({enabled:!!server});}
+   const stored=server?Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(server)))).toString('hex'):null;
+   return Response.json({publicKey:key,enabled:!!server,fingerprint:stored,subscriptionId:stored});
+  },
+ };
+ for(const [name,value] of Object.entries(fakeGlobals)){
+  const descriptor=Object.getOwnPropertyDescriptor(globalThis,name);
+  Object.defineProperty(globalThis,name,{value,configurable:true});
+  t.after(()=>{if(descriptor)Object.defineProperty(globalThis,name,descriptor);else delete globalThis[name];});
+ }
+ const settings=await import('../lib/notification-settings.ts');
+ await settings.checkNotifications();assert.equal(registers,0);
+ await Promise.all([settings.enableNotifications(),settings.enableNotifications()]);
+ assert.equal(registers,1);assert.equal(posts,1);
+ await settings.checkNotifications();assert.equal(settings.getNotificationSnapshot().status,'enabled');assert.equal(posts,1);
+ const replacement=createECDH('prime256v1');replacement.generateKeys();key=replacement.getPublicKey().toString('base64url');
+ await settings.checkNotifications();assert.equal(settings.getNotificationSnapshot().status,'ready');assert.equal(subscribes,1);
+ await settings.enableNotifications();assert.equal(subscribes,2);assert.equal(settings.getNotificationSnapshot().status,'enabled');
+ unsubFails=true;await settings.disableNotifications();
+ assert.equal(settings.getNotificationSnapshot().serverEnabled,false);assert.ok(current);
+ await settings.checkNotifications();assert.equal(settings.getNotificationSnapshot().status,'ready');assert.equal(posts,3);
+ unsubFails=false;await settings.enableNotifications();
+ let removedOther=false;
+ current={...current,endpoint:data.endpoint+'-other',unsubscribe:async()=>{removedOther=true;return true;}};
+ await settings.disableNotifications();assert.equal(removedOther,false,'a different tab may have replaced the old endpoint during opt-out');
+});
+
+test('local VAPID preparation creates keys in the project exclusively when invocations overlap',async()=>{
+ const {mkdtemp,mkdir,copyFile,stat,unlink,rmdir}=await import('node:fs/promises');
+ const {tmpdir}=await import('node:os'),{join}=await import('node:path');
+ const {execFile}=await import('node:child_process'),{promisify}=await import('node:util');
+ const root=await mkdtemp(join(tmpdir(),'ord-test-keys-')),scripts=join(root,'scripts'),caller=join(root,'caller');
+ const target=join(scripts,'prepare-push.mjs'),vars=join(root,'.dev.vars');
+ try {
+  await mkdir(scripts);await mkdir(caller);
+  await copyFile(new URL('../scripts/prepare-push.mjs',import.meta.url),target);
+  const generate=()=>promisify(execFile)(process.execPath,[target],{cwd:caller,windowsHide:true});
+  const result=await Promise.allSettled([generate(),generate()]);
+  assert.equal(result.filter(entry=>entry.status==='fulfilled').length,1);
+  assert.match(result.find(entry=>entry.status==='rejected').reason.stderr,/already exists/);
+  assert.ok((await stat(vars)).isFile());await assert.rejects(stat(join(caller,'.dev.vars')),{code:'ENOENT'});
+ } finally {
+  for(const file of [vars,join(caller,'.dev.vars'),target])await unlink(file).catch(error=>{if(error.code!=='ENOENT')throw error;});
+  await rmdir(caller);await rmdir(scripts);await rmdir(root);
+ }
 });
