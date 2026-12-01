@@ -13,8 +13,4 @@ CREATE INDEX `games_host` ON `games` (`player0`);--> statement-breakpoint
 CREATE INDEX `games_guest` ON `games` (`player1`);--> statement-breakpoint
 CREATE INDEX `ord_limits_expiry` ON `ord_limits` (`expires`);--> statement-breakpoint
 CREATE INDEX `ord_push_device_origin` ON `ord_push_subscriptions` (`device_id`,`origin`);--> statement-breakpoint
-CREATE INDEX `ord_seats_hash` ON `ord_seats` (`seat_hash`);--> statement-breakpoint
-INSERT OR IGNORE INTO ord_code_routes(code, player_id)
-SELECT code, id FROM ord_players WHERE code IS NOT NULL;
---> statement-breakpoint
-UPDATE ord_push_deliveries SET created=unixepoch() WHERE created=0;
+CREATE INDEX `ord_seats_hash` ON `ord_seats` (`seat_hash`);

@@ -13,10 +13,13 @@ function subscription(path='test'){
 }
 const move={id:'move-1',player:0,kind:'play',words:[{text:'RÅT',score:9,cells:[112,113,114]}],score:9,bonus:0,cells:[112,113,114],at:new Date().toISOString()};
 const game={id:'11111111-1111-4111-8111-111111111111',players:['Joakim','Berit'],turn:1,status:'playing'};
-function storage(){
+function storage(beforeReceiptMigration){
  const sql=new DatabaseSync(':memory:');
  const migrations=new URL('../drizzle/',import.meta.url);
- for(const name of readdirSync(migrations).filter(name=>name.endsWith('.sql')).sort())sql.exec(readFileSync(new URL(name,migrations),'utf8'));
+ for(const name of readdirSync(migrations).filter(name=>name.endsWith('.sql')).sort()){
+  if(name.startsWith('0004_'))beforeReceiptMigration?.(sql);
+  sql.exec(readFileSync(new URL(name,migrations),'utf8'));
+ }
  sql.exec("INSERT INTO ord_devices VALUES ('anna-phone','anna'),('berit-phone','berit'),('stranger-phone','stranger');INSERT INTO ord_seats VALUES ('anna','actor-seat'),('berit','recipient-seat'),('stranger','unrelated-seat');");
  const database={prepare(query){const statement={args:[],bind(...args){this.args=args;return this;},async all(){return {results:sql.prepare(query).all(...this.args)};},async first(){return sql.prepare(query).get(...this.args) ?? null;},async run(){return {meta:{changes:Number(sql.prepare(query).run(...this.args).changes)}};}};return statement;},async batch(statements){return Promise.all(statements.map(s=>s.run()));}};
  for(const id of ['anna-phone','berit-phone','stranger-phone']){
@@ -76,13 +79,41 @@ test('invalid, off-curve and browser-expired subscriptions are removed before an
 });
 test('stale move replays are silent and old delivery receipts expire',async()=>{
  const {sql,database}=storage();
- sql.exec("INSERT INTO ord_push_deliveries VALUES ('old','berit-phone',0)");
+ sql.exec("INSERT INTO ord_push_deliveries VALUES ('old','berit-phone',unixepoch()-86401)");
  let count=0;const transport=async()=>{count++;return new Response();};
  await deliverWord(database,game,{...move,at:new Date(Date.now()-86401000).toISOString()},'recipient-seat','actor-seat',vapid,transport);
  assert.equal(count,0);
  await deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,transport);
  assert.equal(sql.prepare("SELECT count(*) n FROM ord_push_deliveries WHERE event_id='old'").get().n,0);assert.equal(count,1);
  sql.close();
+});
+test('upgraded delivery receipts keep blocking replays during bounded adoption and expiry',async()=>{
+ const eventId=`${game.id}:${move.id}`;
+ const {sql,database}=storage(sql=>{
+  const insert=sql.prepare('INSERT INTO ord_push_deliveries(event_id,subscription_id) VALUES (?,?)');
+  for(let i=0;i<200;i++)insert.run('legacy-'+i,'berit-phone');
+  insert.run(eventId,'berit-phone');
+ });
+ try {
+  const count=condition=>sql.prepare('SELECT count(*) n FROM ord_push_deliveries WHERE '+condition).get().n;
+  assert.equal(count('created=0'),201);
+  const insert=sql.prepare('INSERT INTO ord_push_deliveries VALUES (?,?,unixepoch()-86401)');
+  for(let i=0;i<200;i++)insert.run('expired-'+i,'berit-phone');
+  let sends=0;
+  const replay=()=>deliverWord(database,game,move,'recipient-seat','actor-seat',vapid,async()=>{sends++;return new Response();});
+  await replay();
+  assert.equal(count('created=0'),137);
+  assert.equal(count('created>0 AND created<unixepoch()-86400'),136);
+  assert.equal(count("event_id LIKE 'legacy-%'"),200);
+  await Promise.all([replay(),replay(),replay()]);
+  assert.equal(sends,0);assert.equal(count('created=0'),0);assert.equal(count("event_id LIKE 'expired-%'"),0);
+  assert.equal(count('created>=unixepoch()-60'),201);
+  await replay();assert.equal(sends,0);
+  sql.exec('UPDATE ord_push_deliveries SET created=unixepoch()-86401');
+  const next={...move,id:'next-valid-move'};
+  await deliverWord(database,game,next,'recipient-seat','actor-seat',vapid,async()=>{sends++;return new Response();});
+  assert.equal(sends,1);assert.equal(count('created<unixepoch()-86400'),137);
+ } finally {sql.close();}
 });
 test('bounded retry respects Retry-After, rate limits and recipient changes',async()=>{
  for(const [status,header,expect] of [[429,'0',2],[408,'0',2],[503,'90',1],[403,'0',1]]){

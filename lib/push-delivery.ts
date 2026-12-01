@@ -4,6 +4,7 @@ import type { Game, Move } from "./game.ts";
 
 const DAY = 86400;
 const CONCURRENT_SENDS = 4;
+const RECEIPT_BATCH = 64;
 export function isPushEndpoint(value: string) {
   try {
     const url = new URL(value);
@@ -86,7 +87,14 @@ export async function deliverWord(database: D1Database, game: Game, move: Move, 
     database.prepare(`SELECT p.id,p.subscription ${recipients} AND NOT EXISTS
       (SELECT 1 FROM ord_push_deliveries h WHERE h.event_id=? AND h.subscription_id=p.id)`)
       .bind(recipientSeat,actorSeat,eventId).all<StoredSubscription>(),
-    database.prepare("DELETE FROM ord_push_deliveries WHERE created < unixepoch()-?").bind(DAY).run(),
+    database.batch([
+      // Old receipts have no delivery time. Give each a full replay window when first seen.
+      database.prepare(`UPDATE ord_push_deliveries SET created=unixepoch() WHERE rowid IN
+        (SELECT rowid FROM ord_push_deliveries WHERE created=0 LIMIT ?)`).bind(RECEIPT_BATCH),
+      database.prepare(`DELETE FROM ord_push_deliveries WHERE rowid IN
+        (SELECT rowid FROM ord_push_deliveries WHERE created>0 AND created<unixepoch()-? ORDER BY created LIMIT ?)`)
+        .bind(DAY,RECEIPT_BATCH),
+    ]),
   ]);
   const data = notificationFor(game,move);
   async function deliver(row: StoredSubscription) {

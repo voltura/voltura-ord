@@ -15,7 +15,7 @@ This audit covers the playable app, the product page and their development and r
 
 ## Verification
 
-The production build, TypeScript, ESLint, 56 unit tests, the game/player/push HTTP suites and the two-player Chrome journey passed locally. A fresh D1 database accepted all five migrations. Reapplying them reported no pending migrations. Chromium reported zero automated accessibility violations on the six app views tested and on the product page. Physical push delivery and hosted account sign-in were simulated. Changes were verified locally.
+The production build, TypeScript, ESLint, 57 unit tests, the game/player/push HTTP suites and the two-player Chrome journey passed locally. A fresh D1 database accepted all five migrations. Reapplying them reported no pending migrations. Chromium reported zero automated accessibility violations on the six app views tested and on the product page. Physical push delivery and hosted account sign-in were simulated. Changes were verified locally.
 
 The local engine benchmark alternated old and new implementations across five runs and compared the median. On Node 26.13.1, 20,000 dictionary lookups took 43 ms, down from 746 ms. Dealing 1,000 games took 25 ms, down from 111 ms. Applying 2,500 passes against 60 prior moves took 5 ms, down from 503 ms. These are CPU timings on the verification machine.
 
@@ -81,7 +81,7 @@ The HTTP suites exercised actual requests against the built local Worker and D1,
 51. A seat grant checks the device owner inside the write, closing a race with device transfer or logout.
 52. Importing up to 30 saved credentials now uses a bounded bulk query and avoids reading private game snapshots.
 53. Repeated exports of the same scoped link on one device reuse the capability instead of accumulating permanent rows.
-54. The migration restores missing code routes from profiles created before the routing table existed.
+54. Fixed codes from profiles created before the routing table existed remain usable when a player opens, enters or transfers their code.
 55. An exact retry of a successful fixed-code choice retrieves the code without consuming the selection quota.
 56. Concurrent fixed-code choices now use an atomic claim, preserving the first successful choice.
 57. A fresh anonymous home-screen device can restore its one authorized match from a valid recovery cookie even when the seat belongs to a linked account.

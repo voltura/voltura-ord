@@ -33,6 +33,14 @@ async function rate(request:Request,scope:string,max=12){
   if(result.count===1)await db().prepare("DELETE FROM ord_limits WHERE expires<=?").bind(now).run();
 }
 
+// Before code routes existed, the unique ord_players.code column was the invitation registry.
+function restorePlayerCode(playerId:string){
+  return db().prepare("INSERT OR IGNORE INTO ord_code_routes(code,player_id) SELECT code,id FROM ord_players WHERE id=? AND code IS NOT NULL").bind(playerId);
+}
+function restoreRequestedCode(code:string){
+  return db().prepare("INSERT OR IGNORE INTO ord_code_routes(code,player_id) SELECT code,id FROM ord_players WHERE code=?").bind(code);
+}
+
 async function initialize(request:Request,linkAccount:boolean){
   const [d,user]=await Promise.all([device(request),nativeUser(request)]);
   const response=json({ready:true});
@@ -75,6 +83,8 @@ async function initialize(request:Request,linkAccount:boolean){
     const unclaimed="NOT EXISTS(SELECT 1 FROM ord_accounts WHERE player_id=?)";
     await db().batch([
       db().prepare(`INSERT OR IGNORE INTO ord_seats(player_id,seat_hash) SELECT ?,seat_hash FROM ord_seats WHERE player_id=? AND ${unclaimed}`).bind(target,d.player_id,d.player_id),
+      restorePlayerCode(target),
+      restorePlayerCode(d.player_id),
       db().prepare(`UPDATE ord_code_routes SET player_id=? WHERE player_id=? AND ${unclaimed}`).bind(target,d.player_id,d.player_id),
       db().prepare(`UPDATE ord_connections SET owner=? WHERE owner=? AND ${unclaimed}`).bind(target,d.player_id,d.player_id),
       db().prepare(`UPDATE ord_connections SET requester=? WHERE requester=? AND ${unclaimed}`).bind(target,d.player_id,d.player_id),
@@ -97,8 +107,10 @@ async function initialize(request:Request,linkAccount:boolean){
 }
 
 // A merged profile can own aliases. Preserve its chosen code while accepting every historical route.
-const ownCodeQuery=`SELECT c.code FROM ord_code_routes c JOIN ord_players p ON p.id=c.player_id
-  WHERE c.player_id=? ORDER BY c.code=p.code DESC,c.rowid LIMIT 1`;
+const ownCodeQuery=`SELECT COALESCE(
+  CASE WHEN NOT EXISTS(SELECT 1 FROM ord_code_routes r WHERE r.code=p.code AND r.player_id<>p.id) THEN p.code END,
+  (SELECT code FROM ord_code_routes WHERE player_id=p.id ORDER BY rowid LIMIT 1)
+) AS code FROM ord_players p WHERE p.id=?`;
 type MatchSummary={id:string;me:number;host:string;guest:string;status:Game["status"];turn:number};
 export async function hubRead(request:Request){
   sameOrigin(request);
@@ -106,10 +118,14 @@ export async function hubRead(request:Request){
   if(!d)return json({matches:[],incoming:[],outgoing:null,code:null,ownsCode:false,signedIn:false});
   const cutoff=nowSeconds()-requestLifetime;
   const [results,user]=await Promise.all([db().batch([
-    db().prepare(`SELECT code,1 AS owned FROM (${ownCodeQuery})
+    db().prepare(`SELECT code,1 AS owned FROM (${ownCodeQuery}) WHERE code IS NOT NULL
       UNION ALL SELECT code,0 AS owned FROM (
-        SELECT c.code FROM ord_connections x JOIN ord_code_routes c ON c.player_id=x.owner AND (x.route_code IS NULL OR c.code=x.route_code)
-        WHERE x.requester=? AND x.status='approved' ORDER BY x.created DESC,x.rowid DESC,c.rowid LIMIT 1
+        SELECT COALESCE(c.code,p.code) AS code FROM ord_connections x
+        LEFT JOIN ord_code_routes c ON c.player_id=x.owner AND (x.route_code IS NULL OR c.code=x.route_code)
+        LEFT JOIN ord_players p ON p.id=x.owner AND (x.route_code IS NULL OR p.code=x.route_code)
+          AND NOT EXISTS(SELECT 1 FROM ord_code_routes r WHERE r.code=p.code AND r.player_id<>p.id)
+        WHERE x.requester=? AND x.status='approved' AND (c.code IS NOT NULL OR p.code IS NOT NULL)
+        ORDER BY x.created DESC,x.rowid DESC,c.rowid LIMIT 1
       ) ORDER BY owned DESC LIMIT 1`).bind(d.player_id,d.player_id),
     db().prepare(`SELECT g.id,CASE WHEN s.seat_hash=g.player0 THEN 0 ELSE 1 END me,
         json_extract(g.state,'$.players[0]') host,json_extract(g.state,'$.players[1]') guest,
@@ -162,24 +178,30 @@ export async function hubUpdate(request:Request){
   if(input.op==="import")return importMatches(input.matches,d.player_id);
   if(input.op==="code"){
     const code=parseCode(input.code);
-    const owned=()=>db().prepare(ownCodeQuery).bind(d.player_id).first<{code:string}>();
+    const owned=()=>db().prepare(ownCodeQuery).bind(d.player_id).first<{code:string|null}>();
     const current=await owned();
-    if(current)return json(current);
+    if(current?.code)return json(current);
     await rate(request,"choose-code");
     await db().batch([
+      restoreRequestedCode(code),
+      restorePlayerCode(d.player_id),
       db().prepare(`INSERT OR IGNORE INTO ord_code_routes(code,player_id) SELECT ?,?
         WHERE NOT EXISTS(SELECT 1 FROM ord_code_routes WHERE player_id=?)`).bind(code,d.player_id,d.player_id),
       db().prepare(`UPDATE OR IGNORE ord_players SET code=? WHERE id=? AND code IS NULL
         AND EXISTS(SELECT 1 FROM ord_code_routes WHERE code=? AND player_id=?)`).bind(code,d.player_id,code,d.player_id),
     ]);
     const chosen=await owned();
-    if(!chosen)throw new GameError("Den koden är upptagen. Välj några andra siffror.");
+    if(!chosen?.code)throw new GameError("Den koden är upptagen. Välj några andra siffror.");
     return json(chosen);
   }
   if(input.op==="connect"){
     const code=parseCode(input.code),name=nameSchema.parse(input.name);
     await rate(request,"connect");
-    const target=await db().prepare("SELECT player_id id FROM ord_code_routes WHERE code=?").bind(code).first<{id:string}>();
+    const [,resolved]=await db().batch([
+      restoreRequestedCode(code),
+      db().prepare("SELECT player_id id FROM ord_code_routes WHERE code=?").bind(code),
+    ]);
+    const target=resolved.results[0] as {id:string}|undefined;
     if(!target || target.id===d.player_id)throw new GameError("Kontrollera koden med den du ska spela med.");
     const id=crypto.randomUUID(),now=nowSeconds(),cutoff=now-requestLifetime;
     // Keep at most one live outgoing request per device. A full inbox leaves the old request intact.
